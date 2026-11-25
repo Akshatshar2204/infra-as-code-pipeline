@@ -1,0 +1,417 @@
+
+name: CD
+
+on:
+  workflow_call:
+    inputs:
+      target_environment:
+        description: "Target deployment environment"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.target_environment }}
+
+    if: >-
+      (inputs.target_environment == 'staging' &&
+       github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (inputs.target_environment == 'production' &&
+       github.event_name == 'push' &&
+       github.ref == 'refs/heads/main')
+
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.target_environment }}
+
+    concurrency:
+      group: ecs-${{ inputs.target_environment }}
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      ECS_TASK_FAMILY: ${{ vars.ECS_TASK_FAMILY }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
+    steps:
+
+      # 1. Checkout the same commit that passed CI
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # 2. Validate environment-specific deployment variables
+      - name: Validate deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for variable in \
+            AWS_REGION \
+            AWS_ROLE_ARN \
+            ECS_CLUSTER \
+            ECS_SERVICE \
+            ECS_TASK_FAMILY \
+            ECR_REPOSITORY
+          do
+            if [[ -z "${!variable:-}" ]]; then
+              echo "Missing required variable: $variable"
+              exit 1
+            fi
+          done
+
+          echo "Deployment configuration validated."
+
+      # 3. Authenticate with AWS using GitHub OIDC
+      - name: Configure AWS credentials
+        id: aws-auth
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-${{ inputs.target_environment }}
+
+      # 4. Verify AWS identity
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      # 5. Authenticate with ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 6. Build and push the deployment image
+      - name: Build and push Docker image
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          docker build -t "$IMAGE" ./app
+          docker push "$IMAGE"
+
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+          echo "Successfully pushed: $IMAGE"
+
+      # 7. Capture the actual currently deployed task definition
+      - name: Get current ECS task definition
+        id: current-task
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CURRENT_TASK_DEF=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          if [[ -z "$CURRENT_TASK_DEF" || "$CURRENT_TASK_DEF" == "None" ]]; then
+            echo "Could not retrieve the current ECS task definition."
+            exit 1
+          fi
+
+          CURRENT_FAMILY=$(aws ecs describe-task-definition \
+            --task-definition "$CURRENT_TASK_DEF" \
+            --query 'taskDefinition.family' \
+            --output text)
+
+          if [[ "$CURRENT_FAMILY" != "$ECS_TASK_FAMILY" ]]; then
+            echo "Task definition family mismatch."
+            echo "Expected: $ECS_TASK_FAMILY"
+            echo "Actual: $CURRENT_FAMILY"
+            exit 1
+          fi
+
+          echo "previous=$CURRENT_TASK_DEF" >> "$GITHUB_OUTPUT"
+
+          echo "Previous task definition: $CURRENT_TASK_DEF"
+
+          aws ecs describe-task-definition \
+            --task-definition "$CURRENT_TASK_DEF" \
+            --query taskDefinition \
+            > task-definition.json
+
+      # 8. Update the application container image
+      - name: Render new task definition
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: app
+          image: ${{ steps.build-image.outputs.image }}
+
+      # ==========================================
+      # STAGING DEPLOYMENT
+      # ==========================================
+
+      # 9. Deploy to staging only for pull requests
+      - name: Deploy to ECS staging
+        if: inputs.target_environment == 'staging'
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          wait-max-delay-seconds: 15
+
+      # 10. Verify staging ECS service
+      - name: Verify ECS staging deployment
+        if: inputs.target_environment == 'staging'
+        run: |
+          aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].{Status:status,Desired:desiredCount,Running:runningCount,Pending:pendingCount}' \
+            --output table
+
+      # ==========================================
+      # PRODUCTION DEPLOYMENT
+      # ==========================================
+
+      # 11. Deploy to production only on main
+      - name: Deploy to ECS production
+        if: inputs.target_environment == 'production'
+        id: deploy-production
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: false
+
+      # 12. Monitor deployment and automatically rollback
+      - name: Monitor production and rollback on failure
+        if: >-
+          always() &&
+          inputs.target_environment == 'production' &&
+          steps.current-task.outcome == 'success' &&
+          steps.task-def.outcome == 'success'
+        env:
+          PREVIOUS_TASK_DEF: ${{ steps.current-task.outputs.previous }}
+          NEW_TASK_DEF: ${{ steps.deploy-production.outputs.task-definition-arn }}
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          echo "Previous task definition: $PREVIOUS_TASK_DEF"
+          echo "New task definition: $NEW_TASK_DEF"
+
+           # Validate previous task definition
+          if [[ -z "${PREVIOUS_TASK_DEF:-}" || "$PREVIOUS_TASK_DEF" == "None" ]]; then
+            echo "Cannot safely rollback: previous task definition is missing."
+            exit 1
+          fi
+
+          # Check whether new task definition was returned
+          NEW_TASK_DEF_VALID=true
+
+          if [[ -z "${NEW_TASK_DEF:-}" || "$NEW_TASK_DEF" == "None" ]]; then
+            echo "New task definition was not returned."
+            echo "Deployment monitoring will be skipped and rollback initiated."
+            NEW_TASK_DEF_VALID=false
+          fi
+
+          TG_ARN=$(aws elbv2 describe-target-groups \
+            --query "TargetGroups[?TargetGroupName=='${ECS_SERVICE}-tg'].TargetGroupArn | [0]" \
+            --output text)
+
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[?LoadBalancerName=='${ECS_CLUSTER}-alb'].DNSName | [0]" \
+            --output text)
+
+          echo "Target group: $TG_ARN"
+          echo "ALB DNS: $ALB_DNS"
+
+          DEPLOYMENT_SUCCESS=false
+
+          if [[ "$TG_ARN" == "None" || -z "$TG_ARN" ||
+                "$ALB_DNS" == "None" || -z "$ALB_DNS" ||
+                "$NEW_TASK_DEF_VALID" != "true" ]]; then
+            echo "Could not find the expected ALB or target group."
+          else
+
+            for i in $(seq 1 30); do
+
+              ROLLOUT_STATE=$(aws ecs describe-services \
+                --cluster "$ECS_CLUSTER" \
+                --services "$ECS_SERVICE" \
+                --query "services[0].deployments[?taskDefinition=='$NEW_TASK_DEF' && status=='PRIMARY'].rolloutState | [0]" \
+                --output text)
+
+              RUNNING=$(aws ecs describe-services \
+                --cluster "$ECS_CLUSTER" \
+                --services "$ECS_SERVICE" \
+                --query 'services[0].runningCount' \
+                --output text)
+
+              DESIRED=$(aws ecs describe-services \
+                --cluster "$ECS_CLUSTER" \
+                --services "$ECS_SERVICE" \
+                --query 'services[0].desiredCount' \
+                --output text)
+
+              HEALTHY=$(aws elbv2 describe-target-health \
+                --target-group-arn "$TG_ARN" \
+                --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" \
+                --output text)
+
+              echo "[$i/30] rollout=$ROLLOUT_STATE running=$RUNNING desired=$DESIRED healthy=$HEALTHY"
+
+              APP_HEALTHY=false
+
+              if [[ "$ROLLOUT_STATE" == "COMPLETED" ]] &&
+                 [[ "$RUNNING" =~ ^[0-9]+$ ]] &&
+                 [[ "$DESIRED" =~ ^[0-9]+$ ]] &&
+                 [[ "$HEALTHY" =~ ^[0-9]+$ ]] &&
+                 (( RUNNING == DESIRED && HEALTHY >= DESIRED )); then
+
+                if curl --fail --silent --show-error \
+                     --connect-timeout 3 --max-time 5 \
+                     "http://${ALB_DNS}/" >/dev/null &&
+                   curl --fail --silent --show-error \
+                     --connect-timeout 3 --max-time 5 \
+                     "http://${ALB_DNS}/health" >/dev/null; then
+
+                  APP_HEALTHY=true
+                fi
+              fi
+
+              if [[ "$ROLLOUT_STATE" == "COMPLETED" ]] &&
+                 [[ "$APP_HEALTHY" == "true" ]]; then
+
+                DEPLOYMENT_SUCCESS=true
+                echo "Production deployment is healthy."
+                break
+              fi
+
+              if [[ "$ROLLOUT_STATE" == "FAILED" ]]; then
+                echo "ECS deployment reported FAILED."
+                break
+              fi
+
+              sleep 10
+            done
+          fi
+
+          # Successful production deployment
+          if [[ "$DEPLOYMENT_SUCCESS" == "true" ]]; then
+            exit 0
+          fi
+
+          # ======================================
+          # AUTOMATIC PRODUCTION ROLLBACK
+          # ======================================
+
+          echo "Production deployment failed."
+          echo "Rolling back to: $PREVIOUS_TASK_DEF"
+
+          if ! aws ecs update-service \
+          --cluster "$ECS_CLUSTER" \
+          --service "$ECS_SERVICE" \
+          --task-definition "$PREVIOUS_TASK_DEF" \
+          --force-new-deployment; then
+
+          echo "::error::ECS rejected the rollback request."
+          echo "Manual investigation is required."
+          exit 1
+          fi
+
+          echo "Rollback request accepted by ECS."
+
+          ROLLBACK_SUCCESS=false
+
+          for i in $(seq 1 30); do
+
+            RB_STATE=$(aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$ECS_SERVICE" \
+              --query "services[0].deployments[?taskDefinition=='$PREVIOUS_TASK_DEF' && status=='PRIMARY'].rolloutState | [0]" \
+              --output text)
+
+            RB_RUNNING=$(aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$ECS_SERVICE" \
+              --query 'services[0].runningCount' \
+              --output text)
+
+            RB_DESIRED=$(aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$ECS_SERVICE" \
+              --query 'services[0].desiredCount' \
+              --output text)
+
+            RB_HEALTHY=0
+
+            if [[ "$TG_ARN" != "None" && -n "$TG_ARN" ]]; then
+              RB_HEALTHY=$(aws elbv2 describe-target-health \
+                --target-group-arn "$TG_ARN" \
+                --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" \
+                --output text)
+            fi
+
+            RB_APP_HEALTHY=false
+
+            if [[ "$ALB_DNS" != "None" && -n "$ALB_DNS" ]]; then
+              if curl --fail --silent --show-error \
+                   --connect-timeout 3 --max-time 5 \
+                   "http://${ALB_DNS}/" >/dev/null &&
+                 curl --fail --silent --show-error \
+                   --connect-timeout 3 --max-time 5 \
+                   "http://${ALB_DNS}/health" >/dev/null; then
+
+                RB_APP_HEALTHY=true
+              fi
+            fi
+
+            echo "Rollback [$i/30] state=$RB_STATE running=$RB_RUNNING desired=$RB_DESIRED healthy=$RB_HEALTHY"
+
+            if [[ "$RB_STATE" == "COMPLETED" ]] &&
+               [[ "$RB_RUNNING" =~ ^[0-9]+$ ]] &&
+               [[ "$RB_DESIRED" =~ ^[0-9]+$ ]] &&
+               [[ "$RB_HEALTHY" =~ ^[0-9]+$ ]] &&
+               (( RB_RUNNING == RB_DESIRED && RB_HEALTHY >= RB_DESIRED )) &&
+               [[ "$RB_APP_HEALTHY" == "true" ]]; then
+
+              ROLLBACK_SUCCESS=true
+              echo "Rollback completed and application is healthy."
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [[ "$ROLLBACK_SUCCESS" == "true" ]]; then
+            echo "Rollback succeeded, but deployment remains marked as failed."
+          else
+            echo "Rollback did not become healthy within 60 seconds."
+          fi
+
+          exit 1
+
+      # 13. Show final ECS service status
+      - name: Show final ECS service
+        if: always() && steps.aws-auth.outcome == 'success'
+        run: |
+          aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].{Status:status,Desired:desiredCount,Running:runningCount,Pending:pendingCount,TaskDefinition:taskDefinition}' \
+            --output table
