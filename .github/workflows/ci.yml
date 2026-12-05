@@ -1,0 +1,119 @@
+name: CI - Test, Validate and Build
+
+run-name: ${{ github.event_name == 'push' && github.event.head_commit.message || format('PR {0} - {1}', github.event.pull_request.number, github.event.pull_request.title) }}
+
+on:
+  pull_request:
+    branches:
+      - main
+
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+
+  terraform-checks:
+    name: Terraform Format, Validate and TFLint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.16.4"
+
+      - name: Terraform format check
+        working-directory: terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform initialization without backend
+        working-directory: terraform
+        run: terraform init -backend=false -input=false
+
+      - name: Terraform validation
+        working-directory: terraform
+        run: terraform validate
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: "v0.64.0"
+          cache: true
+
+      - name: Initialize TFLint
+        working-directory: terraform
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init --config "$(pwd)/.tflint.hcl"
+
+      - name: Run TFLint
+        working-directory: terraform
+        run: tflint --recursive --config "$(pwd)/.tflint.hcl" --format compact
+
+  python-tests:
+    name: Python Application Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install application dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+          pip install pytest
+
+      - name: Run application tests
+        run: python -m pytest app/tests -v
+
+  docker-build:
+    name: Docker Image Build Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --tag "infra-as-code-pipeline:${GITHUB_SHA}" \
+            ./app
+
+  deploy:
+    name: Deploy to staging after successful CI
+
+    needs:
+      - terraform-checks
+      - python-tests
+      - docker-build
+
+    if: |
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+
+    permissions:
+      contents: read
+      id-token: write
+
+    uses: ./.github/workflows/cd.yml
+
+    with:
+      target_environment: staging
