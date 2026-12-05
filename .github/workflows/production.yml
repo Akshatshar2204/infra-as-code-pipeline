@@ -1,0 +1,59 @@
+name: CD - Production Deployment
+
+run-name: "Production deployment - ${{ github.sha }}"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify-ci:
+    name: Verify successful CI for this commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Check successful CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUNS_JSON=$(gh api \
+            "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&head_sha=${COMMIT_SHA}&status=completed&per_page=100")
+
+          SUCCESSFUL_RUNS=$(jq \
+            '[.workflow_runs[] | select(.conclusion == "success")] | length' \
+            <<< "$RUNS_JSON")
+
+          if [[ "$SUCCESSFUL_RUNS" -lt 1 ]]; then
+            echo "::error::No successful CI run found for this main commit."
+            exit 1
+          fi
+
+          echo "Successful CI verified for ${COMMIT_SHA}."
+
+  deploy-production:
+    name: Deploy to production after successful CI
+    needs: verify-ci
+
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    uses: ./.github/workflows/cd.yml
+
+    with:
+      target_environment: production

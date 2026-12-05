@@ -1,5 +1,7 @@
 name: CI - Test, Validate and Build
 
+run-name: ${{ github.event_name == 'push' && github.event.head_commit.message || format('PR {0} - {1}', github.event.pull_request.number, github.event.pull_request.title) }}
+
 on:
   pull_request:
     branches:
@@ -115,24 +117,3 @@ jobs:
 
     with:
       target_environment: staging
-
-  deploy-production:
-    name: Deploy to production after successful CI
-
-    needs:
-      - terraform-checks
-      - python-tests
-      - docker-build
-
-    if: |
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main'
-
-    permissions:
-      contents: read
-      id-token: write
-
-    uses: ./.github/workflows/cd.yml
-
-    with:
-      target_environment: production

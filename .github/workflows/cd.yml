@@ -1,4 +1,3 @@
-
 name: CD
 
 on:
@@ -21,7 +20,7 @@ jobs:
        github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (inputs.target_environment == 'production' &&
-       github.event_name == 'push' &&
+       github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/main')
 
     runs-on: ubuntu-latest
@@ -50,6 +49,8 @@ jobs:
       # 1. Checkout the same commit that passed CI
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
 
       # 2. Validate environment-specific deployment variables
       - name: Validate deployment configuration
@@ -209,12 +210,13 @@ jobs:
           NEW_TASK_DEF: ${{ steps.deploy-production.outputs.task-definition-arn }}
         shell: bash
         run: |
+
           set -uo pipefail
 
           echo "Previous task definition: $PREVIOUS_TASK_DEF"
           echo "New task definition: $NEW_TASK_DEF"
 
-           # Validate previous task definition
+          # Validate previous task definition
           if [[ -z "${PREVIOUS_TASK_DEF:-}" || "$PREVIOUS_TASK_DEF" == "None" ]]; then
             echo "Cannot safely rollback: previous task definition is missing."
             exit 1
