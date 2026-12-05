@@ -1,6 +1,11 @@
+
+
 name: CI - Test, Validate and Build
 
-run-name: ${{ github.event_name == 'push' && github.event.head_commit.message || format('PR {0} - {1}', github.event.pull_request.number, github.event.pull_request.title) }}
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.run_label ||
+      (github.event_name == 'push' && github.event.head_commit.message) ||
+      format('PR #{0} - {1}', github.event.pull_request.number, github.event.pull_request.title) }}
 
 on:
   pull_request:
@@ -11,22 +16,106 @@ on:
     branches:
       - main
 
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: "Full commit SHA from main to validate"
+        required: true
+        type: string
+
+      run_label:
+        description: "Exact commit subject for the selected SHA"
+        required: true
+        type: string
+
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || inputs.target_sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
 
+  validate-target:
+    name: Validate selected main commit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout main history
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Verify selected commit and commit message
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          EXPECTED_SUBJECT: ${{ inputs.run_label }}
+          SELECTED_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$SELECTED_REF" != "refs/heads/main" ]]; then
+            echo "::error::Manual historical CI must be run from main."
+            exit 1
+          fi
+
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Provide a valid full commit SHA."
+            exit 1
+          fi
+
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --no-tags
+
+          git cat-file -e "${TARGET_SHA}^{commit}"
+
+          if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main; then
+            echo "::error::Selected commit is not part of main history."
+            exit 1
+          fi
+
+          ACTUAL_SUBJECT=$(git show -s --format=%s "$TARGET_SHA")
+
+          if [[ "$ACTUAL_SUBJECT" != "$EXPECTED_SUBJECT" ]]; then
+            echo "::error::Commit message does not match the selected SHA."
+            echo "Expected: $ACTUAL_SUBJECT"
+            echo "Provided: $EXPECTED_SUBJECT"
+            exit 1
+          fi
+
+          for path in \
+            terraform/main.tf \
+            app/Dockerfile \
+            app/requirements.txt \
+            app/tests/test_app.py
+          do
+            if ! git cat-file -e "${TARGET_SHA}:${path}" 2>/dev/null; then
+              echo "::error::Required project file missing: $path"
+              exit 1
+            fi
+          done
+
+          echo "Validated commit: $TARGET_SHA"
+          echo "Commit subject: $ACTUAL_SUBJECT"
+
+      - name: Automatic CI event
+        if: github.event_name != 'workflow_dispatch'
+        run: echo "Using the commit associated with the automatic CI event."
+
   terraform-checks:
     name: Terraform Format, Validate and TFLint
+    needs: validate-target
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -46,28 +135,34 @@ jobs:
         run: terraform validate
 
       - name: Setup TFLint
+        if: hashFiles('terraform/.tflint.hcl') != ''
         uses: terraform-linters/setup-tflint@v6
         with:
           tflint_version: "v0.64.0"
           cache: true
 
       - name: Initialize TFLint
+        if: hashFiles('terraform/.tflint.hcl') != ''
         working-directory: terraform
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: tflint --init --config "$(pwd)/.tflint.hcl"
 
       - name: Run TFLint
+        if: hashFiles('terraform/.tflint.hcl') != ''
         working-directory: terraform
         run: tflint --recursive --config "$(pwd)/.tflint.hcl" --format compact
 
   python-tests:
     name: Python Application Tests
+    needs: validate-target
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -85,16 +180,19 @@ jobs:
 
   docker-build:
     name: Docker Image Build Validation
+    needs: validate-target
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Build Docker image
         run: |
           docker build \
-            --tag "infra-as-code-pipeline:${GITHUB_SHA}" \
+            --tag "infra-as-code-pipeline:${{ inputs.target_sha || github.sha }}" \
             ./app
 
   deploy:
