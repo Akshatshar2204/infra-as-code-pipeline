@@ -59,6 +59,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Remove accidental leading and trailing whitespace.
+          TARGET_SHA="$(printf '%s' "$TARGET_SHA" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          EXPECTED_SUBJECT="$(printf '%s' "$EXPECTED_SUBJECT" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
           if [[ "$SELECTED_REF" != "refs/heads/main" ]]; then
             echo "::error::Manual historical CI must be run from main."
             exit 1
