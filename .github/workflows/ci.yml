@@ -24,7 +24,12 @@ on:
         type: string
 
       run_label:
-        description: "Exact commit subject for the selected SHA"
+        description: "Display title for this run in Actions history"
+        required: true
+        type: string
+
+      expected_subject:
+        description: "Exact Git commit subject for the selected SHA"
         required: true
         type: string
 
@@ -53,7 +58,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           TARGET_SHA: ${{ inputs.target_sha }}
-          EXPECTED_SUBJECT: ${{ inputs.run_label }}
+          EXPECTED_SUBJECT: ${{ inputs.expected_subject }}
           SELECTED_REF: ${{ github.ref }}
         shell: bash
         run: |
