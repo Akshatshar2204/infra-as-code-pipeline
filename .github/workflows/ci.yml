@@ -46,6 +46,9 @@ jobs:
     name: Validate selected main commit
     runs-on: ubuntu-latest
 
+    outputs:
+      target_sha: ${{ steps.verify.outputs.target_sha }}
+
     steps:
       - name: Checkout main history
         if: github.event_name == 'workflow_dispatch'
@@ -55,6 +58,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify selected commit and commit message
+        id: verify
         if: github.event_name == 'workflow_dispatch'
         env:
           TARGET_SHA: ${{ inputs.target_sha }}
@@ -110,6 +114,7 @@ jobs:
 
           echo "Validated commit: $TARGET_SHA"
           echo "Commit subject: $ACTUAL_SUBJECT"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Automatic CI event
         if: github.event_name != 'workflow_dispatch'
@@ -124,7 +129,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.target_sha || github.sha }}
+          ref: ${{ needs.validate-target.outputs.target_sha || github.sha }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -171,7 +176,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.target_sha || github.sha }}
+          ref: ${{ needs.validate-target.outputs.target_sha || github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -196,12 +201,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.target_sha || github.sha }}
+          ref: ${{ needs.validate-target.outputs.target_sha || github.sha }}
 
       - name: Build Docker image
         run: |
           docker build \
-            --tag "infra-as-code-pipeline:${{ inputs.target_sha || github.sha }}" \
+            --tag "infra-as-code-pipeline:${{ needs.validate-target.outputs.target_sha || github.sha }}" \
             ./app
 
   deploy:
