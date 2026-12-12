@@ -1,10 +1,44 @@
-name: CD
+name: CD - Build, Push and Deploy to ECS
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.run_label ||
+      format('CD - {0}', inputs.target_environment) }}
 
 on:
   workflow_call:
     inputs:
       target_environment:
         description: "Target deployment environment"
+        required: true
+        type: string
+
+      target_sha:
+        description: "Validated commit SHA to deploy"
+        required: false
+        type: string
+
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: "Deployment environment"
+        required: true
+        type: choice
+        options:
+          - staging
+        default: staging
+
+      target_sha:
+        description: "Full commit SHA from main to deploy"
+        required: true
+        type: string
+
+      run_label:
+        description: "Display title for this CD run"
+        required: true
+        type: string
+
+      expected_subject:
+        description: "Exact Git commit subject for the selected SHA"
         required: true
         type: string
 
@@ -17,8 +51,10 @@ jobs:
 
     if: >-
       (inputs.target_environment == 'staging' &&
-       github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository) ||
+       ((github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main'))) ||
       (inputs.target_environment == 'production' &&
        github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/main')
@@ -46,13 +82,80 @@ jobs:
 
     steps:
 
-      # 1. Checkout the same commit that passed CI
+      # 1. Checkout main history for manual commit validation
+      - name: Checkout main history
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # 2. Validate the selected commit before deployment
+      - name: Validate selected commit and subject
+        id: validate-target
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          EXPECTED_SUBJECT: ${{ inputs.expected_subject }}
+          SELECTED_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TARGET_SHA="$(printf '%s' "$TARGET_SHA" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          EXPECTED_SUBJECT="$(printf '%s' "$EXPECTED_SUBJECT" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+          if [[ "$SELECTED_REF" != "refs/heads/main" ]]; then
+            echo "::error::Manual CD deployment must be run from main."
+            exit 1
+          fi
+
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Provide a valid full commit SHA."
+            exit 1
+          fi
+
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --no-tags
+
+          git cat-file -e "${TARGET_SHA}^{commit}"
+
+          if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main; then
+            echo "::error::Selected commit is not part of main history."
+            exit 1
+          fi
+
+          ACTUAL_SUBJECT=$(git show -s --format=%s "$TARGET_SHA")
+
+          if [[ "$ACTUAL_SUBJECT" != "$EXPECTED_SUBJECT" ]]; then
+            echo "::error::Commit subject does not match the selected SHA."
+            echo "Expected subject: $EXPECTED_SUBJECT"
+            echo "Actual subject:   $ACTUAL_SUBJECT"
+            exit 1
+          fi
+
+          for file in \
+            terraform/main.tf \
+            app/Dockerfile \
+            app/requirements.txt \
+            app/tests/test_app.py
+          do
+            if ! git cat-file -e "${TARGET_SHA}:${file}" 2>/dev/null; then
+              echo "::error::Required project file missing: $file"
+              exit 1
+            fi
+          done
+
+          echo "Validated commit: $TARGET_SHA"
+          echo "Commit subject: $ACTUAL_SUBJECT"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+      # 3. Checkout the validated commit
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ steps.validate-target.outputs.target_sha || inputs.target_sha || github.sha }}
 
-      # 2. Validate environment-specific deployment variables
+      # 4. Validate environment-specific deployment variables
       - name: Validate deployment configuration
         shell: bash
         run: |
@@ -74,7 +177,7 @@ jobs:
 
           echo "Deployment configuration validated."
 
-      # 3. Authenticate with AWS using GitHub OIDC
+      # 5. Authenticate with AWS using GitHub OIDC
       - name: Configure AWS credentials
         id: aws-auth
         uses: aws-actions/configure-aws-credentials@v6
@@ -83,21 +186,21 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: GitHubActions-${{ inputs.target_environment }}
 
-      # 4. Verify AWS identity
+      # 6. Verify AWS identity
       - name: Verify AWS identity
         run: aws sts get-caller-identity
 
-      # 5. Authenticate with ECR
+      # 7. Authenticate with ECR
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 6. Build and push the deployment image
+      # 8. Build and push the deployment image
       - name: Build and push Docker image
         id: build-image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ steps.validate-target.outputs.target_sha || inputs.target_sha || github.sha }}
         run: |
           set -euo pipefail
 
@@ -110,7 +213,7 @@ jobs:
 
           echo "Successfully pushed: $IMAGE"
 
-      # 7. Capture the actual currently deployed task definition
+      # 9. Capture the actual currently deployed task definition
       - name: Get current ECS task definition
         id: current-task
         shell: bash
@@ -149,7 +252,7 @@ jobs:
             --query taskDefinition \
             > task-definition.json
 
-      # 8. Update the application container image
+      # 10. Update the application container image
       - name: Render new task definition
         id: task-def
         uses: aws-actions/amazon-ecs-render-task-definition@v1
@@ -162,7 +265,7 @@ jobs:
       # STAGING DEPLOYMENT
       # ==========================================
 
-      # 9. Deploy to staging only for pull requests
+      # 11. Deploy to staging for pull requests and manual runs
       - name: Deploy to ECS staging
         if: inputs.target_environment == 'staging'
         uses: aws-actions/amazon-ecs-deploy-task-definition@v2
@@ -173,7 +276,7 @@ jobs:
           wait-for-service-stability: true
           wait-max-delay-seconds: 15
 
-      # 10. Verify staging ECS service
+      # 12. Verify staging ECS service
       - name: Verify ECS staging deployment
         if: inputs.target_environment == 'staging'
         run: |
@@ -187,7 +290,7 @@ jobs:
       # PRODUCTION DEPLOYMENT
       # ==========================================
 
-      # 11. Deploy to production only on main
+      # 13. Deploy to production only on main
       - name: Deploy to ECS production
         if: inputs.target_environment == 'production'
         id: deploy-production
@@ -198,7 +301,7 @@ jobs:
           cluster: ${{ env.ECS_CLUSTER }}
           wait-for-service-stability: false
 
-      # 12. Monitor deployment and automatically rollback
+      # 14. Monitor deployment and automatically rollback
       - name: Monitor production and rollback on failure
         if: >-
           always() &&
@@ -408,7 +511,7 @@ jobs:
 
           exit 1
 
-      # 13. Show final ECS service status
+      # 15. Show final ECS service status
       - name: Show final ECS service
         if: always() && steps.aws-auth.outcome == 'success'
         run: |
