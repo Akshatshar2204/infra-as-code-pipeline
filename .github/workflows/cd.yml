@@ -24,8 +24,8 @@ on:
         required: true
         type: choice
         options:
-          - staging
-        default: staging
+          - production
+        default: production
 
       target_sha:
         description: "Full commit SHA from main to deploy"
@@ -51,10 +51,8 @@ jobs:
 
     if: >-
       (inputs.target_environment == 'staging' &&
-       ((github.event_name == 'pull_request' &&
-         github.event.pull_request.head.repo.full_name == github.repository) ||
-        (github.event_name == 'workflow_dispatch' &&
-         github.ref == 'refs/heads/main'))) ||
+       github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
       (inputs.target_environment == 'production' &&
        github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/main')
@@ -155,7 +153,72 @@ jobs:
         with:
           ref: ${{ steps.validate-target.outputs.target_sha || inputs.target_sha || github.sha }}
 
-      # 4. Validate environment-specific deployment variables
+      # 4. Run CI checks against the selected production commit before AWS authentication
+      - name: Setup Terraform
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.16.4"
+
+      - name: Terraform format check
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        working-directory: terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform initialization without backend
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        working-directory: terraform
+        run: terraform init -backend=false -input=false
+
+      - name: Terraform validation
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        working-directory: terraform
+        run: terraform validate
+
+      - name: Setup TFLint
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != '' && hashFiles('terraform/.tflint.hcl') != ''
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: "v0.64.0"
+          cache: true
+
+      - name: Initialize TFLint
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != '' && hashFiles('terraform/.tflint.hcl') != ''
+        working-directory: terraform
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init --config "$(pwd)/.tflint.hcl"
+
+      - name: Run TFLint
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != '' && hashFiles('terraform/.tflint.hcl') != ''
+        working-directory: terraform
+        run: tflint --recursive --config "$(pwd)/.tflint.hcl" --format compact
+
+      - name: Setup Python
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install application dependencies
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+          pip install pytest
+
+      - name: Run application tests
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        run: python -m pytest app/tests -v
+
+      - name: Validate Docker image build
+        if: github.event_name == 'workflow_dispatch' && inputs.target_sha != ''
+        run: |
+          docker build \
+            --tag "infra-as-code-pipeline:production-validation" \
+            ./app
+
+      # 5. Validate environment-specific deployment variables
       - name: Validate deployment configuration
         shell: bash
         run: |
@@ -177,7 +240,7 @@ jobs:
 
           echo "Deployment configuration validated."
 
-      # 5. Authenticate with AWS using GitHub OIDC
+      # 6. Authenticate with AWS using GitHub OIDC
       - name: Configure AWS credentials
         id: aws-auth
         uses: aws-actions/configure-aws-credentials@v6
@@ -186,16 +249,16 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: GitHubActions-${{ inputs.target_environment }}
 
-      # 6. Verify AWS identity
+      # 7. Verify AWS identity
       - name: Verify AWS identity
         run: aws sts get-caller-identity
 
-      # 7. Authenticate with ECR
+      # 8. Authenticate with ECR
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 8. Build and push the deployment image
+      # 9. Build and push the deployment image
       - name: Build and push Docker image
         id: build-image
         env:
@@ -213,7 +276,7 @@ jobs:
 
           echo "Successfully pushed: $IMAGE"
 
-      # 9. Capture the actual currently deployed task definition
+      # 10. Capture the actual currently deployed task definition
       - name: Get current ECS task definition
         id: current-task
         shell: bash
@@ -252,7 +315,7 @@ jobs:
             --query taskDefinition \
             > task-definition.json
 
-      # 10. Update the application container image
+      # 11. Update the application container image
       - name: Render new task definition
         id: task-def
         uses: aws-actions/amazon-ecs-render-task-definition@v1
@@ -265,7 +328,7 @@ jobs:
       # STAGING DEPLOYMENT
       # ==========================================
 
-      # 11. Deploy to staging for pull requests and manual runs
+      # 12. Deploy to staging for pull requests
       - name: Deploy to ECS staging
         if: inputs.target_environment == 'staging'
         uses: aws-actions/amazon-ecs-deploy-task-definition@v2
@@ -276,7 +339,7 @@ jobs:
           wait-for-service-stability: true
           wait-max-delay-seconds: 15
 
-      # 12. Verify staging ECS service
+      # 13. Verify staging ECS service
       - name: Verify ECS staging deployment
         if: inputs.target_environment == 'staging'
         run: |
@@ -290,7 +353,7 @@ jobs:
       # PRODUCTION DEPLOYMENT
       # ==========================================
 
-      # 13. Deploy to production only on main
+      # 14. Deploy to production only on main
       - name: Deploy to ECS production
         if: inputs.target_environment == 'production'
         id: deploy-production
@@ -301,7 +364,7 @@ jobs:
           cluster: ${{ env.ECS_CLUSTER }}
           wait-for-service-stability: false
 
-      # 14. Monitor deployment and automatically rollback
+      # 15. Monitor deployment and automatically rollback
       - name: Monitor production and rollback on failure
         if: >-
           always() &&
@@ -511,7 +574,7 @@ jobs:
 
           exit 1
 
-      # 15. Show final ECS service status
+      # 16. Show final ECS service status
       - name: Show final ECS service
         if: always() && steps.aws-auth.outcome == 'success'
         run: |
